@@ -37,7 +37,7 @@ func (m *Monad) AddStep(step Step) {
 	m.steps = append(m.steps, step)
 }
 
-// Runs the steps. If any "do" step returns an error, the previous steps will be undone in the opposite order
+// Runs the steps serially. If any "do" step returns an error, the previous steps will be undone in the opposite order
 // they were done in. If any undo step fails, Run will stop and return the original error in the
 // "do" stage joined with the error from the "undo" stage. If all previous steps are undone
 // successfully, only the original "do" stage error will be returned. Errors in the "do" stage
@@ -62,6 +62,57 @@ func (m *Monad) Run() error {
 	}
 
 	return nil
+}
+
+type stepResult struct {
+	Index int
+	Error error
+}
+
+// Runs the steps in parallel. If any "do" step returns an error, all steps that did not return an error
+// will be undone in parallel.
+func (m *Monad) RunParallel() error {
+	resultChan := make(chan stepResult)
+
+	for i, s := range m.steps {
+		go func() {
+			err := s.Do()
+			resultChan <- stepResult{Index: i, Error: err}
+		}()
+	}
+
+	var err error
+	successIndexes := []int{}
+	for i := range len(m.steps) {
+		result := <-resultChan
+		if result.Error != nil {
+			doErr := fmt.Errorf("%w: step %d do failed: %w", ErrDo, i, result.Error)
+			err = errors.Join(err, doErr)
+		} else {
+			successIndexes = append(successIndexes, result.Index)
+		}
+	}
+
+	if len(successIndexes) == len(m.steps) {
+		return nil
+	}
+
+	for _, i := range successIndexes {
+		go func() {
+			err := m.steps[i].Undo()
+			resultChan <- stepResult{Index: i, Error: err}
+		}()
+	}
+
+	for range len(successIndexes) {
+		result := <-resultChan
+		if result.Error != nil {
+			undoErr := fmt.Errorf("%w: step %d undo failed: %w", ErrUndo, result.Index, result.Error)
+			err = errors.Join(err, undoErr)
+		}
+	}
+
+	return err
 }
 
 // Convenient wrapper for constructing and running a new monad in one function call.
